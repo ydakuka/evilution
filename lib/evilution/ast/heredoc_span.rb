@@ -33,6 +33,33 @@ module Evilution::AST::HeredocSpan
     max_end - offset
   end
 
+  # The physical lines Ruby consumes after each heredoc opener, including
+  # the terminator. A declaration can span these lines without owning the
+  # heredoc, so its inline AST location alone cannot locate them.
+  def body_ranges(tree)
+    ranges = []
+    pending = [tree]
+    until pending.empty?
+      node = pending.pop
+      pending.concat(node.compact_child_nodes)
+      range = body_range(node)
+      ranges << range if range
+    end
+    ranges.sort_by(&:begin)
+  end
+
+  def body_range(node)
+    return unless node.respond_to?(:heredoc?) && node.heredoc?
+
+    closing = node.closing_loc
+    return unless closing
+
+    content = node.respond_to?(:content_loc) ? node.content_loc : node.parts.first&.location
+    first = content || closing
+    (first.start_offset - first.start_column)...closing.end_offset
+  end
+  private_class_method :body_range
+
   class Walker < Prism::Visitor
     def initialize(start_offset, end_offset, &block)
       super()

@@ -3,6 +3,8 @@
 require "prism"
 require_relative "../ast"
 require_relative "literal_callable"
+require_relative "heredoc_span"
+require_relative "parse_cache"
 
 # The callables written out in a callback or validation declaration of a
 # class body:
@@ -35,6 +37,65 @@ module Evilution::AST::CallbackDeclaration
   Options = Data.define(:arguments, :declaration, :label) do
     # What mutations go into.
     def node = arguments
+  end
+
+  # A call may start on the line of an earlier heredoc opener and finish
+  # past its terminator. When replayed on its own, it needs the lexer to
+  # skip those lines again. A dummy heredoc preserves line continuations
+  # and multiline literals, and its discarded body runs no foreign code.
+  class Replay
+    MARKER = "EVILUTION_HEREDOC"
+    OPENER = "if false; <<'#{MARKER}'; end; ".freeze
+    private_constant :MARKER, :OPENER
+
+    def initialize(file_path, file_source)
+      @file_path = file_path
+      @file_source = file_source
+    end
+
+    def source_for(source, offset)
+      bytes = source.b
+      newline = bytes.index("\n")
+      return source unless newline && heredoc_opener_before?(offset)
+
+      start = newline + 1
+      finish = pending_end(offset + start, offset + bytes.bytesize) - offset
+      return source if finish == start
+
+      replace_bodies(bytes, start...finish).force_encoding(source.encoding)
+    end
+
+    private
+
+    def heredoc_opener_before?(offset)
+      line_start = offset
+      line_start -= 1 while line_start.positive? && @file_source.getbyte(line_start - 1) != 10
+      @file_source.byteslice(line_start...offset).include?("<<")
+    end
+
+    def replace_bodies(bytes, range)
+      newlines = bytes.byteslice(range).scan(/\r?\n/)
+      terminator_ending = newlines.pop
+      "#{OPENER}#{bytes.byteslice(0, range.begin)}#{newlines.join}#{MARKER}#{terminator_ending}#{bytes.byteslice(range.end..)}"
+    end
+
+    # Only bodies pending at the declaration's first newline belong here.
+    # An enclosing heredoc can start before it and contain real Ruby code.
+    def pending_end(start, limit)
+      finish = start
+      bodies.each do |body|
+        next if body.begin < start
+        break if body.begin > finish || body.end > limit
+
+        finish = [finish, body.end].max
+      end
+      finish
+    end
+
+    def bodies
+      tree = Evilution::AST::ParseCache.tree_for(@file_path, @file_source)
+      Evilution::AST::HeredocSpan.body_ranges(tree)
+    end
   end
 
   NAME = /\A(?:validate|validates|validates_\w+|(?:before|after|around)_\w+)\z/

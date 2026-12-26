@@ -2,6 +2,7 @@
 
 require_relative "../mutator"
 require_relative "restore_source_cache"
+require_relative "../ast/callback_declaration"
 
 # The two sources a worker evaluates for a mutation of a subject's file: the
 # mutated file, to load the mutation, and the original, to put the file back
@@ -83,6 +84,13 @@ class Evilution::Mutator::LoadSources
     return {} unless redeclared_subject?
 
     first = @subject.line_number
-    { keep_offset: offset, keep_lines: first..(first + @subject.source.count("\n")), keep_source: @subject.source }
+    { keep_offset: offset, keep_lines: first..(first + @subject.source.count("\n")), keep_source: replay_source }
+  end
+
+  def replay_source
+    return @subject.source unless @subject.kind == :callback && @subject.byte_range
+
+    @replay_source ||= Evilution::AST::CallbackDeclaration::Replay.new(@subject.file_path, @file_source)
+                                                                  .source_for(@subject.source, @subject.byte_range.begin)
   end
 end

@@ -224,4 +224,190 @@ RSpec.describe Evilution::AST::CallbackDeclaration do
       end
     end
   end
+
+  describe "::Replay" do
+    def declaration_of(code)
+      Prism.parse(code).value.breadth_first_search do |node|
+        node.is_a?(Prism::CallNode) && node.name == :validates
+      end
+    end
+
+    def replay(code)
+      declaration = declaration_of(code)
+      described_class::Replay.new("callback.rb", code).source_for(declaration.slice, declaration.start_offset)
+    end
+
+    let(:model) do
+      Class.new do
+        def self.validates(attribute, **options)
+          [attribute, options]
+        end
+      end
+    end
+
+    it "returns a single-line validation as written when a foreign heredoc opens on the same line" do
+      code = <<~RUBY
+        class Order
+          @note = <<~NOTE; validates :title, presence: true
+            unrelated
+          NOTE
+        end
+      RUBY
+
+      expect(replay(code)).to eq("validates :title, presence: true")
+    end
+
+    it "keeps a continued declaration across multiple foreign heredocs with interpolation" do
+      code = <<~'RUBY'
+        class Order
+          @notes = [<<~FIRST, <<~SECOND]; validates \
+            before interpolation
+            #{raise "foreign interpolation"}
+            after interpolation
+          FIRST
+            other note
+          SECOND
+            :title, presence: true
+        end
+      RUBY
+
+      expect(model.class_eval(replay(code))).to eq([:title, { presence: true }])
+    end
+
+    it "skips a nested foreign heredoc and the neighboring heredoc that follows it" do
+      code = <<~'RUBY'
+        class Order
+          @notes = [<<~OUTER, <<~TAIL]; validates(
+            outer #{<<~INNER}
+              inner text
+            INNER
+            remaining outer text
+          OUTER
+            tail text
+          TAIL
+            :title, presence: true)
+        end
+      RUBY
+
+      expect(model.class_eval(replay(code))).to eq([:title, { presence: true }])
+    end
+
+    it "preserves the content of a multiline literal interrupted by a foreign heredoc" do
+      code = <<~RUBY
+        class Order
+          @note = <<~NOTE; validates :title, message: 'first
+            unrelated
+          NOTE
+          second'
+        end
+      RUBY
+
+      expect(model.class_eval(replay(code))).to eq([:title, { message: "first\n  second" }])
+    end
+
+    it "handles a multibyte attribute name before a foreign heredoc body" do
+      code = <<~RUBY
+        class Order
+          @note = <<~NOTE; validates :café,
+            unrelated
+          NOTE
+            presence: true
+        end
+      RUBY
+
+      expect(model.class_eval(replay(code))).to eq([:café, { presence: true }])
+    end
+
+    it "preserves line numbers when a blank line follows a foreign heredoc" do
+      code = <<~RUBY
+        class Order
+          @note = <<~NOTE; validates(
+            unrelated
+          NOTE
+
+            :title, line: __LINE__)
+        end
+      RUBY
+
+      first_line = declaration_of(code).location.start_line
+      expect(model.class_eval(replay(code), "callback.rb", first_line)).to eq([:title, { line: 6 }])
+    end
+
+    it "preserves the encoding of non-ASCII validation arguments after skipping a heredoc" do
+      code = <<~RUBY.encode(Encoding::ISO_8859_1)
+        # encoding: ISO-8859-1
+        class Order
+          @note = <<~NOTE; validates(
+            unrelated
+          NOTE
+            :title, message: "café")
+        end
+      RUBY
+
+      expect(model.class_eval(replay(code))).to eq([:title, { message: "café".encode(code.encoding) }])
+    end
+
+    it "keeps a validation's own heredoc after a shift expression" do
+      code = <<~RUBY
+        class Order
+          1 << 2; validates(
+            :title, message: <<~TEXT
+              own text
+            TEXT
+          )
+        end
+      RUBY
+
+      expect(model.class_eval(replay(code))).to eq([:title, { message: "own text\n" }])
+    end
+
+    it "keeps a validation's own heredoc when an earlier line opened another heredoc" do
+      code = <<~RUBY
+        class Order
+          @note = <<~NOTE
+            unrelated
+          NOTE
+          validates(:title, message: <<~TEXT
+            own text
+          TEXT
+          )
+        end
+      RUBY
+
+      expect(model.class_eval(replay(code))).to eq([:title, { message: "own text\n" }])
+    end
+
+    it "preserves a declaration inside an enclosing heredoc interpolation" do
+      code = <<~'RUBY'
+        note = <<~NOTE
+          #{
+            class Order
+              1 << 2; validates(
+                :title, presence: true
+              )
+            end
+          }
+        NOTE
+      RUBY
+
+      expect(replay(code)).to eq(declaration_of(code).slice)
+    end
+
+    it "skips an inner foreign heredoc when the declaration is inside another heredoc's interpolation" do
+      code = <<~'RUBY'
+        note = <<~OUTER
+          #{
+            class Order
+              @note = <<~INNER; validates(
+                unrelated
+              INNER
+                :title, presence: true)
+            end
+          }
+        OUTER
+      RUBY
+
+      expect(model.class_eval(replay(code))).to eq([:title, { presence: true }])
+    end
+  end
 end
